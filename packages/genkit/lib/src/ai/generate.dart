@@ -51,7 +51,6 @@ GenerateAction defineGenerateAction(Registry registry) {
           status: StatusCodes.INVALID_ARGUMENT,
         );
       }
-      // TODO: resolve middleware from `options.use`.
       final response = await runGenerateAction(
         registry,
         options,
@@ -102,7 +101,14 @@ abstract class GenerateConfig {}
             status: StatusCodes.NOT_FOUND,
           );
         }
-        resolvedMiddleware.add(def.create(mw.middlewareRef!.config));
+
+        final config = mw.middlewareRef!.config;
+        final parsedConfig =
+            (config is Map<String, dynamic> && def.configSchema != null)
+            ? def.configSchema!.parse(config)
+            : config;
+
+        resolvedMiddleware.add(def.create(parsedConfig));
       } else {
         throw GenkitException(
           'Invalid middleware type: ${mw.runtimeType}. Expected GenerateMiddleware or GenerateMiddlewareRef.',
@@ -393,19 +399,11 @@ Future<GenerateResponseHelper> _runGenerateLoop(
     ..add(response.message!)
     ..add(Message(role: Role.tool, content: toolResponses));
 
-  final nextOptions = GenerateActionOptions(
-    model: options.model,
-    docs: options.docs,
-    messages: newMessages,
-    tools: options.tools,
-    toolChoice: options.toolChoice,
-    config: options.config,
-    output: options.output,
-    resume: null, // Clear resume as we handled it
-    returnToolRequests: options.returnToolRequests,
-    maxTurns: options.maxTurns,
-    stepName: options.stepName,
-  );
+  final nextOptions = GenerateActionOptions.fromJson({
+    ...options.toJson(),
+    'messages': newMessages.map((e) => e.toJson()).toList(),
+    'resume': null,
+  });
 
   // Recursively call composedGenerate for the next turn
   return composedGenerate((
@@ -463,7 +461,19 @@ Future<GenerateResponseHelper> _runGenerateAction(
     'config': resolvedConfigMap,
   });
 
-  final resolved = _resolveMiddleware(registry, middleware);
+  final resolved = _resolveMiddleware(
+    registry,
+    middleware ??
+        options.use
+            ?.whereType<MiddlewareRef>()
+            .map(
+              (m) => (
+                middlewareRef: middlewareRef(name: m.name, config: m.config),
+                middlewareInstance: null,
+              ),
+            )
+            .toList(),
+  );
   final generateRegistry = resolved.registry;
   final resolvedMiddleware = resolved.middleware;
 
@@ -526,21 +536,14 @@ Future<GenerateResponseHelper> _runGenerateAction(
           );
         }
       }
-      opts = GenerateActionOptions(
-        model: opts.model,
-        messages: opts.messages,
-        config: opts.config,
-        tools: opts.tools,
-        toolChoice: opts.toolChoice,
-        returnToolRequests: opts.returnToolRequests,
-        maxTurns: opts.maxTurns,
-        output: opts.output,
-        resume: GenerateResumeOptions(
+      opts = GenerateActionOptions.fromJson({
+        ...opts.toJson(),
+        'resume': GenerateResumeOptions(
           respond: respond,
           restart: [],
           metadata: opts.resume?.metadata,
-        ),
-      );
+        ).toJson(),
+      });
 
       return composedGenerate((
         request: opts,
@@ -584,12 +587,15 @@ Future<GenerateResponseHelper> generateHelper<CustomOptions>(
   Registry registry, {
   String? prompt,
   List<Message>? messages,
+  List<DocumentData>? docs,
+  List<String>? resources,
   ModelRef<CustomOptions>? model,
   CustomOptions? config,
   List<String>? tools,
   String? toolChoice,
   bool? returnToolRequests,
   int? maxTurns,
+  String? stepName,
   GenerateActionOutputConfig? output,
   Map<String, dynamic>? context,
   StreamingCallback<GenerateResponseChunk>? onChunk,
@@ -655,13 +661,29 @@ Future<GenerateResponseHelper> generateHelper<CustomOptions>(
     GenerateActionOptions(
       model: resolvedModelName,
       messages: resolvedMessages,
+      docs: docs,
+      resources: resources,
       config: resolvedConfigMap,
       tools: tools,
       toolChoice: toolChoice,
       returnToolRequests: returnToolRequests,
       maxTurns: maxTurns,
+      stepName: stepName,
       output: output,
       resume: resolvedResume,
+      use: middleware
+          ?.map((m) {
+            final ref = m.middlewareRef;
+            if (ref != null) {
+              return MiddlewareRef(
+                name: ref.name,
+                config: _configToMap(ref.config),
+              );
+            }
+            return null;
+          })
+          .whereType<MiddlewareRef>()
+          .toList(),
     ),
     (
       streamingRequested: onChunk != null,
