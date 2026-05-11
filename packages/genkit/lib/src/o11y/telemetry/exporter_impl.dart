@@ -12,211 +12,63 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import 'dart:convert';
-
-import 'package:http/http.dart' as http;
+import 'package:dartastic_opentelemetry/dartastic_opentelemetry.dart';
 import 'package:logging/logging.dart';
-import 'package:opentelemetry/api.dart' as api;
-import 'package:opentelemetry/sdk.dart' as sdk;
 
 final _logger = Logger('CollectorHttpExporter');
 
+/// Wires up a span exporter that pushes traces to the Genkit dev UI's
+/// collector endpoint at `$baseUrl/api/otlp/...`.
+///
+/// Uses Dartastic's built-in OTLP/HTTP-JSON exporter — Dartastic ships
+/// proto3-JSON-encoded OTLP on every signal natively (`OtlpHttpProtocol.httpJson`),
+/// so Genkit no longer needs a hand-rolled `CollectorHttpExporter` to
+/// produce the JSON wire format the dev UI expects. Spans are wrapped
+/// in [SimpleSpanProcessor] (export-on-end, no batching) to match the
+/// dev UI's expectation of near-real-time visibility.
+///
+/// If the host application has already called `OTel.initialize` —
+/// e.g. it has its own primary OTLP exporter pointing at a production
+/// collector — the Genkit dev UI exporter is *added* alongside the
+/// existing processors via `tracerProvider.addSpanProcessor(...)`.
+/// Both exporters fire on each span.
+///
+/// If no host has called `OTel.initialize`, this function bootstraps
+/// OTel itself with the Genkit dev UI exporter as the sole span
+/// processor. `OTel.initialize` is fire-and-forget here (its returned
+/// Future is intentionally not awaited) — by the time the next span
+/// is created, init has completed. The late-binding proxy returned by
+/// `OTel.tracerProvider()` survives this transition, so any tracer
+/// captured at module load (`final _tracer = OTel.tracerProvider().getTracer(...)`)
+/// keeps working.
 void setupExporter(String baseUrl) {
   try {
-    final exporter = CollectorHttpExporter('$baseUrl/api/otlp');
-    final processor = RealtimeSpanProcessor(exporter);
-    final provider = sdk.TracerProviderBase(processors: [processor]);
-    api.registerGlobalTracerProvider(provider);
+    // The OTLP exporter ALWAYS suffixes `/v1/traces` (per the OTLP
+    // spec). The Genkit dev UI's collector endpoint is `$baseUrl/api/otlp`,
+    // so pass the endpoint already terminated with `/v1/traces` and
+    // Dartastic leaves it alone. If the dev UI grows to also accept
+    // the non-suffixed path, the trailing `/v1/traces` can be dropped.
+    final exporter = OtlpHttpSpanExporter(
+      OtlpHttpExporterConfig(
+        endpoint: '$baseUrl/api/otlp/v1/traces',
+        protocol: OtlpHttpProtocol.httpJson,
+      ),
+    );
+    final processor = SimpleSpanProcessor(exporter);
+    if (OTel.isInitialized) {
+      OTel.tracerProvider().addSpanProcessor(processor);
+    } else {
+      OTel.initialize(
+        serviceName: 'genkit-dart',
+        endpoint: '$baseUrl/api/otlp',
+        spanProcessor: processor,
+      );
+    }
   } catch (e, stackTrace) {
     _logger.warning(
       'Failed to configure telemetry exporter: $e',
       e,
       stackTrace,
     );
-  }
-}
-
-class CollectorHttpExporter implements sdk.SpanExporter {
-  final Uri _uri;
-  final Map<String, String> _headers;
-  final http.Client _client;
-  bool _isShutdown = false;
-
-  CollectorHttpExporter(
-    String url, {
-    Map<String, String> headers = const {},
-    http.Client? client,
-  }) : _uri = Uri.parse(url),
-       _headers = {...headers},
-       _client = client ?? http.Client();
-
-  @override
-  void export(List<sdk.ReadOnlySpan> spans) {
-    if (_isShutdown) {
-      return;
-    }
-
-    final body = {'resourceSpans': _translateSpans(spans)};
-
-    _client
-        .post(
-          _uri,
-          headers: {'Content-Type': 'application/json', ..._headers},
-          body: jsonEncode(body),
-        )
-        .then(
-          (_) {},
-          onError: (e, stackTrace) {
-            _logger.severe('Failed to export spans: $e', stackTrace);
-          },
-        );
-  }
-
-  @override
-  void forceFlush() {
-    // This exporter does not buffer spans, so this is a no-op.
-  }
-
-  @override
-  void shutdown() {
-    _isShutdown = true;
-  }
-
-  List<Map<String, dynamic>> _translateSpans(List<sdk.ReadOnlySpan> spans) {
-    final resourceSpans =
-        <
-          sdk.Resource,
-          Map<sdk.InstrumentationScope, List<Map<String, dynamic>>>
-        >{};
-
-    for (final span in spans) {
-      final resource = span.resource;
-      final scope = span.instrumentationScope;
-
-      final scopeSpans = resourceSpans.putIfAbsent(resource, () => {});
-      final spanList = scopeSpans.putIfAbsent(scope, () => []);
-
-      spanList.add(_translateSpan(span));
-    }
-
-    return resourceSpans.entries.map((resourceEntry) {
-      return {
-        'resource': {
-          'attributes': _translateAttributes(resourceEntry.key.attributes),
-          'droppedAttributesCount': 0,
-        },
-        'scopeSpans': resourceEntry.value.entries.map((scopeEntry) {
-          return {
-            'scope': {
-              'name': scopeEntry.key.name,
-              'version': scopeEntry.key.version,
-            },
-            'spans': scopeEntry.value,
-          };
-        }).toList(),
-      };
-    }).toList();
-  }
-
-  Map<String, dynamic> _translateSpan(sdk.ReadOnlySpan span) {
-    final map = <String, dynamic>{
-      'traceId': span.spanContext.traceId.toString(),
-      'spanId': span.spanContext.spanId.toString(),
-      'name': span.name,
-      'kind': _translateSpanKind(span.kind),
-      'startTimeUnixNano': span.startTime.toInt().toString(),
-      'endTimeUnixNano': (span.endTime?.toInt() ?? 0).toString(),
-      'attributes': _translateAttributes(span.attributes),
-      'droppedAttributesCount': 0,
-      'events': [],
-      'droppedEventsCount': 0,
-      'status': _translateStatus(span.status),
-      'links': [],
-      'droppedLinksCount': 0,
-    };
-    if (span.parentSpanId.isValid) {
-      map['parentSpanId'] = span.parentSpanId.toString();
-    }
-    return map;
-  }
-
-  int _translateSpanKind(api.SpanKind kind) {
-    return switch (kind) {
-      api.SpanKind.internal => 1,
-      api.SpanKind.server => 2,
-      api.SpanKind.client => 3,
-      api.SpanKind.producer => 4,
-      api.SpanKind.consumer => 5,
-    };
-  }
-
-  List<Map<String, dynamic>> _translateAttributes(sdk.Attributes attributes) {
-    final result = <Map<String, dynamic>>[];
-    for (var key in attributes.keys) {
-      final value = attributes.get(key);
-      if (value is String) {
-        result.add({
-          'key': key,
-          'value': {'stringValue': value},
-        });
-      } else if (value is bool) {
-        result.add({
-          'key': key,
-          'value': {'boolValue': value},
-        });
-      } else if (value is int) {
-        result.add({
-          'key': key,
-          'value': {'intValue': value},
-        });
-      } else if (value is double) {
-        result.add({
-          'key': key,
-          'value': {'doubleValue': value},
-        });
-      } else {
-        result.add({
-          'key': key,
-          'value': {'stringValue': value.toString()},
-        });
-      }
-    }
-    return result;
-  }
-
-  Map<String, dynamic> _translateStatus(api.SpanStatus status) {
-    final code = switch (status.code) {
-      api.StatusCode.ok => 1,
-      api.StatusCode.error => 2,
-      api.StatusCode.unset => 0,
-    };
-    return {'code': code, 'message': status.description};
-  }
-}
-
-class RealtimeSpanProcessor implements sdk.SpanProcessor {
-  final sdk.SpanExporter _exporter;
-
-  RealtimeSpanProcessor(this._exporter);
-
-  @override
-  void onStart(sdk.ReadWriteSpan span, api.Context parentContext) {
-    _exporter.export([span]);
-  }
-
-  @override
-  void onEnd(sdk.ReadOnlySpan span) {
-    _exporter.export([span]);
-  }
-
-  @override
-  void shutdown() {
-    _exporter.shutdown();
-  }
-
-  @override
-  void forceFlush() {
-    // ignore: deprecated_member_use
-    _exporter.forceFlush();
   }
 }

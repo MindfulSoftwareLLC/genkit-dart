@@ -15,9 +15,15 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:opentelemetry/api.dart' as api;
+import 'package:dartastic_opentelemetry/dartastic_opentelemetry.dart';
 
-final _tracer = api.globalTracerProvider.getTracer('genkit-dart');
+// `OTel.tracerProvider().getTracer(...)` returns a late-binding proxy,
+// so this module-load capture stays correct after the host application
+// later calls `OTel.initialize`. Pre-init the proxy resolves to a noop
+// tracer; post-init it resolves to the real SDK-backed tracer. See
+// `lib/src/trace/late_binding_tracer.dart` in dartastic_opentelemetry
+// for the design rationale.
+final _tracer = OTel.tracerProvider().getTracer('genkit-dart');
 
 typedef TelemetryContext = ({
   Map<String, String> attributes,
@@ -32,31 +38,29 @@ Future<Output> runInNewSpan<Input, Output>(
   Input? input,
   Map<String, String>? attributes,
 }) async {
-  final parentContext = Zone.current[#api.context] as api.Context?;
-  final spanAttributes = <api.Attribute>[];
-  spanAttributes.add(api.Attribute.fromString('genkit:name', name));
-  if (actionType != null) {
-    spanAttributes.addAll([
-      api.Attribute.fromString('genkit:type', actionType),
-      // tmp hack...
-      if (actionType == 'flow')
-        api.Attribute.fromString('genkit:metadata:flow:name', name),
-    ]);
-  }
+  // Genkit propagates its own active context via a Zone value rather
+  // than relying on the OTel SDK's Zone-based mechanism — preserved
+  // from the original Workiva-based implementation so existing Genkit
+  // callers that thread context through this key continue to work.
+  final parentContext = Zone.current[#api.context] as Context?;
+
+  final attrMap = <String, Object>{
+    'genkit:name': name,
+    if (actionType != null) 'genkit:type': actionType,
+    // tmp hack — flows additionally tag themselves with the flow name
+    // under a metadata key that downstream tooling expects.
+    if (actionType == 'flow') 'genkit:metadata:flow:name': name,
+  };
   if (input != null) {
     try {
-      spanAttributes.add(
-        api.Attribute.fromString('genkit:input', jsonEncode(input)),
-      );
+      attrMap['genkit:input'] = jsonEncode(input);
     } catch (e) {
-      spanAttributes.add(
-        api.Attribute.fromString('genkit:input', 'Unable to encode input: $e'),
-      );
+      attrMap['genkit:input'] = 'Unable to encode input: $e';
     }
   }
-  attributes?.forEach((key, value) {
-    spanAttributes.add(api.Attribute.fromString(key, value));
-  });
+  attributes?.forEach((key, value) => attrMap[key] = value);
+  final spanAttributes = OTel.attributesFromMap(attrMap);
+
   final span = parentContext == null
       ? _tracer.startSpan(name, attributes: spanAttributes)
       : _tracer.startSpan(
@@ -74,31 +78,27 @@ Future<Output> runInNewSpan<Input, Output>(
         );
         final output = await fn(telemetryContext);
         telemetryContext.attributes.forEach((key, value) {
-          span.setAttribute(api.Attribute.fromString(key, value));
+          span.setStringAttribute<String>(key, value);
         });
         try {
-          span.setAttribute(
-            api.Attribute.fromString('genkit:output', jsonEncode(output)),
-          );
+          span.setStringAttribute<String>('genkit:output', jsonEncode(output));
         } catch (e) {
           // Ignore json encoding errors for output
-          span.setAttribute(
-            api.Attribute.fromString(
-              'genkit:output',
-              'Unable to encode output: $e',
-            ),
+          span.setStringAttribute<String>(
+            'genkit:output',
+            'Unable to encode output: $e',
           );
         }
         return output;
       } catch (e, s) {
         span
-          ..setStatus(api.StatusCode.error, e.toString())
+          ..setStatus(SpanStatusCode.Error, e.toString())
           ..recordException(e, stackTrace: s);
         rethrow;
       } finally {
         span.end();
       }
     },
-    zoneValues: {#api.context: api.contextWithSpan(api.Context.current, span)},
+    zoneValues: {#api.context: Context.current.withSpan(span)},
   );
 }
