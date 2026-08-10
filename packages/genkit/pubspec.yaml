@@ -9,7 +9,7 @@ environment:
   sdk: ^3.10.0
 
 dependencies:
-  dartastic_opentelemetry: ^1.1.0-beta.6
+  dartastic_opentelemetry: ^1.1.0-beta.12
   http: ^1.6.0
   json_annotation: ^4.9.0
   json_schema_builder: ^0.1.3
