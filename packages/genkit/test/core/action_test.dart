@@ -34,11 +34,16 @@ abstract class $TestOutput {
 void main() {
   final exporter = TextExporter();
   final processor = SimpleSpanProcessor(exporter);
-  // `OTel.tracerProvider()` returns a late-binding proxy; pre-init it
-  // resolves to a noop SDK wrapper whose `addSpanProcessor` attaches
-  // the test's TextExporter so spans flow through it from the very
-  // first test.
-  OTel.tracerProvider().addSpanProcessor(processor);
+  // Bring the SDK up and attach the test exporter in one step.
+  // `OTel.tracerProvider()` throws until `initialize` has run, so the
+  // processor cannot be attached at module scope; each test file gets
+  // its own isolate, so initializing here is safe.
+  setUpAll(() async {
+    await OTel.initialize(
+      serviceName: 'genkit-action-test',
+      spanProcessor: processor,
+    );
+  });
 
   group('Action', () {
     setUp(exporter.reset);

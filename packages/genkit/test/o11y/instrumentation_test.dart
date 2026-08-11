@@ -31,14 +31,19 @@ void main() {
       // before any subsequent OTel calls or the new processor would
       // attach to the about-to-be-discarded noop wrapper.
       //
-      // The late-binding proxy held by `runInNewSpan`'s `_tracer`
-      // module-load capture survives `OTel.reset` — it just resolves
-      // to a fresh noop wrapper on its next call.
+      // `runInNewSpan` resolves its tracer per call, so it picks up
+      // whichever provider is installed by the re-initialization below.
       await OTel.reset();
 
       exporter = TextExporter();
       processor = SimpleSpanProcessor(exporter);
-      OTel.tracerProvider().addSpanProcessor(processor);
+      // Re-initialize rather than attaching to `OTel.tracerProvider()`:
+      // after a reset the SDK is down again, and its provider throws
+      // until `initialize` has run.
+      await OTel.initialize(
+        serviceName: 'genkit-instrumentation-test',
+        spanProcessor: processor,
+      );
 
       genkit = Genkit();
     });

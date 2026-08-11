@@ -55,7 +55,18 @@ void setupExporter(String baseUrl) {
       ),
     );
     final processor = SimpleSpanProcessor(exporter);
-    if (OTel.isInitialized) {
+    // Has the host already initialized the SDK?
+    //
+    // A non-null factory is not the answer: the API installs a NO-OP
+    // factory lazily, so one exists as soon as any API-only code runs.
+    // `OTel.initialize` upgrades that no-op to a real SDK factory, and
+    // its own double-init guard distinguishes them with exactly this
+    // test. Asking the same question the same way keeps this on
+    // published API -- `OTel.isInitialized` is not in the SDK and is not
+    // planned.
+    final factory = OTelFactory.otelFactory;
+    final hostInitialized = factory != null && !factory.isAPIFactory;
+    if (hostInitialized) {
       OTel.tracerProvider().addSpanProcessor(processor);
     } else {
       OTel.initialize(

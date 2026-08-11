@@ -49,15 +49,6 @@ dev_dependencies:
 # even before the host calls `OTel.initialize`. Remove these overrides
 # (and the matching ones in package pubspecs) once the upstream packages
 # publish to pub.dev.
-dependency_overrides:
-  dartastic_opentelemetry:
-    git:
-      url: https://github.com/MindfulSoftwareLLC/dartastic_opentelemetry.git
-      ref: feat/late-binding-proxies
-  dartastic_opentelemetry_api:
-    git:
-      url: https://github.com/MindfulSoftwareLLC/dartastic_opentelemetry_api.git
-      ref: feat/noop-default-factory
   
 melos:
   name: genkit_workspace

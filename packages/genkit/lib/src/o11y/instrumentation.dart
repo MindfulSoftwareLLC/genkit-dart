@@ -17,13 +17,30 @@ import 'dart:convert';
 
 import 'package:dartastic_opentelemetry/dartastic_opentelemetry.dart';
 
-// `OTel.tracerProvider().getTracer(...)` returns a late-binding proxy,
-// so this module-load capture stays correct after the host application
-// later calls `OTel.initialize`. Pre-init the proxy resolves to a noop
-// tracer; post-init it resolves to the real SDK-backed tracer. See
-// `lib/src/trace/late_binding_tracer.dart` in dartastic_opentelemetry
-// for the design rationale.
-final _tracer = OTel.tracerProvider().getTracer('genkit-dart');
+/// The tracer, resolved per call rather than captured at module load.
+///
+/// Genkit is a library: it cannot require the host application to have
+/// called `OTel.initialize` before any genkit code runs. The SDK's
+/// `OTel.tracerProvider()` throws until that happens, so a module-load
+/// capture cannot work — it would throw at import time in any host that
+/// initializes later, or never.
+///
+/// So ask who is installed. The API lazily installs a no-op factory, and
+/// `OTel.initialize` upgrades it to a real SDK factory; `isAPIFactory` is
+/// how the SDK's own double-init guard tells them apart. When the SDK is
+/// up, take the SDK's provider; when it is not, take the API's, which
+/// no-ops rather than throwing. Both yield an [APITracer], because the
+/// SDK's `Tracer implements APITracer`.
+///
+/// Resolving per call is also what makes a host that initializes AFTER
+/// genkit loads work correctly: the next span picks up the real tracer.
+APITracer get _tracer {
+  final factory = OTelFactory.otelFactory;
+  final sdkInitialized = factory != null && !factory.isAPIFactory;
+  return sdkInitialized
+      ? OTel.tracerProvider().getTracer('genkit-dart')
+      : OTelAPI.tracerProvider().getTracer('genkit-dart');
+}
 
 typedef TelemetryContext = ({
   Map<String, String> attributes,
