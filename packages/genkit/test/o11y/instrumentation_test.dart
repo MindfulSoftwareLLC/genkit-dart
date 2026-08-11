@@ -12,31 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import 'package:dartastic_opentelemetry/dartastic_opentelemetry.dart';
 import 'package:genkit/genkit.dart';
-import 'package:opentelemetry/api.dart' as api;
-import 'package:opentelemetry/sdk.dart' as sdk;
 import 'package:test/test.dart';
 import '../test_util.dart';
 
 void main() {
   group('Instrumentation with nested spans', () {
-    late sdk.TracerProviderBase provider;
     late TextExporter exporter;
-    late sdk.SimpleSpanProcessor processor;
+    late SimpleSpanProcessor processor;
     late Genkit genkit;
 
-    setUp(() {
-      // Set up an in-memory exporter to capture spans
+    setUp(() async {
+      // Reset OTel between tests so each test starts with a clean
+      // tracer-provider state, then wire a fresh in-memory exporter.
+      // `OTel.reset` is async — it shuts down processors and waits a
+      // tick for resources to be released — so this must be awaited
+      // before any subsequent OTel calls or the new processor would
+      // attach to the about-to-be-discarded noop wrapper.
+      //
+      // `runInNewSpan` resolves its tracer per call, so it picks up
+      // whichever provider is installed by the re-initialization below.
+      await OTel.reset();
+
       exporter = TextExporter();
-      processor = sdk.SimpleSpanProcessor(exporter);
-      provider = sdk.TracerProviderBase(processors: [processor]);
-      api.registerGlobalTracerProvider(provider);
+      processor = SimpleSpanProcessor(exporter);
+      // Re-initialize rather than attaching to `OTel.tracerProvider()`:
+      // after a reset the SDK is down again, and its provider throws
+      // until `initialize` has run.
+      await OTel.initialize(
+        serviceName: 'genkit-instrumentation-test',
+        spanProcessor: processor,
+      );
 
       genkit = Genkit();
     });
 
-    tearDown(() {
-      provider.shutdown();
+    tearDown(() async {
+      await processor.shutdown();
     });
 
     test(
@@ -59,7 +72,7 @@ void main() {
         await parentFlow('World');
 
         // Force flush to ensure spans are exported
-        processor.forceFlush();
+        await processor.forceFlush();
 
         final spans = exporter.spans;
         expect(spans.length, 2);
@@ -68,8 +81,11 @@ void main() {
         final childSpan = spans.firstWhere((s) => s.name == 'childFlow');
 
         // Verify the parent-child relationship
-        expect(childSpan.parentSpanId, parentSpan.spanContext.spanId);
-        expect(parentSpan.parentSpanId.isValid, isFalse);
+        expect(
+          childSpan.spanContext.parentSpanId,
+          parentSpan.spanContext.spanId,
+        );
+        expect(parentSpan.spanContext.parentSpanId?.isValid, isFalse);
       },
     );
   });

@@ -15,9 +15,32 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:opentelemetry/api.dart' as api;
+import 'package:dartastic_opentelemetry/dartastic_opentelemetry.dart';
 
-final _tracer = api.globalTracerProvider.getTracer('genkit-dart');
+/// The tracer, resolved per call rather than captured at module load.
+///
+/// Genkit is a library: it cannot require the host application to have
+/// called `OTel.initialize` before any genkit code runs. The SDK's
+/// `OTel.tracerProvider()` throws until that happens, so a module-load
+/// capture cannot work — it would throw at import time in any host that
+/// initializes later, or never.
+///
+/// So ask who is installed. The API lazily installs a no-op factory, and
+/// `OTel.initialize` upgrades it to a real SDK factory; `isAPIFactory` is
+/// how the SDK's own double-init guard tells them apart. When the SDK is
+/// up, take the SDK's provider; when it is not, take the API's, which
+/// no-ops rather than throwing. Both yield an [APITracer], because the
+/// SDK's `Tracer implements APITracer`.
+///
+/// Resolving per call is also what makes a host that initializes AFTER
+/// genkit loads work correctly: the next span picks up the real tracer.
+APITracer get _tracer {
+  final factory = OTelFactory.otelFactory;
+  final sdkInitialized = factory != null && !factory.isAPIFactory;
+  return sdkInitialized
+      ? OTel.tracerProvider().getTracer('genkit-dart')
+      : OTelAPI.tracerProvider().getTracer('genkit-dart');
+}
 
 typedef TelemetryContext = ({
   Map<String, String> attributes,
@@ -32,31 +55,29 @@ Future<Output> runInNewSpan<Input, Output>(
   Input? input,
   Map<String, String>? attributes,
 }) async {
-  final parentContext = Zone.current[#api.context] as api.Context?;
-  final spanAttributes = <api.Attribute>[];
-  spanAttributes.add(api.Attribute.fromString('genkit:name', name));
-  if (actionType != null) {
-    spanAttributes.addAll([
-      api.Attribute.fromString('genkit:type', actionType),
-      // tmp hack...
-      if (actionType == 'flow')
-        api.Attribute.fromString('genkit:metadata:flow:name', name),
-    ]);
-  }
+  // Genkit propagates its own active context via a Zone value rather
+  // than relying on the OTel SDK's Zone-based mechanism — preserved
+  // from the original Workiva-based implementation so existing Genkit
+  // callers that thread context through this key continue to work.
+  final parentContext = Zone.current[#api.context] as Context?;
+
+  final attrMap = <String, Object>{
+    'genkit:name': name,
+    if (actionType != null) 'genkit:type': actionType,
+    // tmp hack — flows additionally tag themselves with the flow name
+    // under a metadata key that downstream tooling expects.
+    if (actionType == 'flow') 'genkit:metadata:flow:name': name,
+  };
   if (input != null) {
     try {
-      spanAttributes.add(
-        api.Attribute.fromString('genkit:input', jsonEncode(input)),
-      );
+      attrMap['genkit:input'] = jsonEncode(input);
     } catch (e) {
-      spanAttributes.add(
-        api.Attribute.fromString('genkit:input', 'Unable to encode input: $e'),
-      );
+      attrMap['genkit:input'] = 'Unable to encode input: $e';
     }
   }
-  attributes?.forEach((key, value) {
-    spanAttributes.add(api.Attribute.fromString(key, value));
-  });
+  attributes?.forEach((key, value) => attrMap[key] = value);
+  final spanAttributes = OTel.attributesFromMap(attrMap);
+
   final span = parentContext == null
       ? _tracer.startSpan(name, attributes: spanAttributes)
       : _tracer.startSpan(
@@ -74,31 +95,27 @@ Future<Output> runInNewSpan<Input, Output>(
         );
         final output = await fn(telemetryContext);
         telemetryContext.attributes.forEach((key, value) {
-          span.setAttribute(api.Attribute.fromString(key, value));
+          span.setStringAttribute<String>(key, value);
         });
         try {
-          span.setAttribute(
-            api.Attribute.fromString('genkit:output', jsonEncode(output)),
-          );
+          span.setStringAttribute<String>('genkit:output', jsonEncode(output));
         } catch (e) {
           // Ignore json encoding errors for output
-          span.setAttribute(
-            api.Attribute.fromString(
-              'genkit:output',
-              'Unable to encode output: $e',
-            ),
+          span.setStringAttribute<String>(
+            'genkit:output',
+            'Unable to encode output: $e',
           );
         }
         return output;
       } catch (e, s) {
         span
-          ..setStatus(api.StatusCode.error, e.toString())
+          ..setStatus(SpanStatusCode.Error, e.toString())
           ..recordException(e, stackTrace: s);
         rethrow;
       } finally {
         span.end();
       }
     },
-    zoneValues: {#api.context: api.contextWithSpan(api.Context.current, span)},
+    zoneValues: {#api.context: Context.current.withSpan(span)},
   );
 }

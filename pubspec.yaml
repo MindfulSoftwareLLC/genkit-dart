@@ -41,6 +41,14 @@ dev_dependencies:
   pub_semver: ^2.2.0
   test: ^1.30.0
   yaml: ^3.1.2
+
+# Dartastic OpenTelemetry (SDK + API) are not yet published at the
+# beta.6 / 1.1.0-beta.4 cuts these branches target — overriding to the
+# in-flight feature branches so Genkit can consume the late-binding
+# proxy work that makes `OTel.tracer()` at module load behave correctly
+# even before the host calls `OTel.initialize`. Remove these overrides
+# (and the matching ones in package pubspecs) once the upstream packages
+# publish to pub.dev.
   
 melos:
   name: genkit_workspace
